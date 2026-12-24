@@ -21,6 +21,8 @@ namespace SRMultiplayer.EpicSDK
         private bool localIdentityFailureQueued;
         private const int MaxPacketsPerTick = 512;
         private const float ReceiveBudgetSeconds = 0.003f;
+        private const float IdentityRecoveryWindowSeconds = 30f;
+        private float lastIdentityRecoveryAt = -1000f;
         
         private static SocketId SRMP_SOCKETID = new SocketId { SocketName = "SRMP" };
 
@@ -45,8 +47,19 @@ namespace SRMultiplayer.EpicSDK
         {
             if (!active) return;
             var authentication = EpicApplication.Instance?.Authentication;
-            if (authentication == null || !authentication.IsLoggedIn || authentication.ProductUserId == null)
+            if (authentication == null)
+            {
                 QueueLocalIdentityFailure("EOS authentication is no longer available to this P2P session");
+            }
+            else if (!authentication.IsLoggedIn || authentication.ProductUserId == null)
+            {
+                // EOS Connect credentials expire after a while and the login
+                // layer renews them in the background. Pause P2P while that
+                // renewal is in flight instead of ending everyone's session.
+                if (authentication.IsLoggingIn)
+                    return;
+                QueueLocalIdentityFailure("EOS authentication is no longer available to this P2P session");
+            }
             // EOS callbacks establish player identities before their first
             // authentication/data packet is drained in this same frame.
             var actionCount = queuedActions.Count;
@@ -193,6 +206,27 @@ namespace SRMultiplayer.EpicSDK
             SRMP.Log("[EOS] " + reason);
         }
 
+        /// <summary>
+        /// EOS answers InvalidUser when the Connect login token has expired.
+        /// Renew the login and let Tick wait for it instead of tearing the
+        /// session down. Returns false when renewal does not help.
+        /// </summary>
+        private bool TryRecoverIdentity(string reason)
+        {
+            var authentication = EpicApplication.Instance?.Authentication;
+            if (authentication == null)
+                return false;
+            if (authentication.IsLoggingIn)
+                return true;
+            if (Time.realtimeSinceStartup - lastIdentityRecoveryAt < IdentityRecoveryWindowSeconds)
+                return false;
+
+            lastIdentityRecoveryAt = Time.realtimeSinceStartup;
+            SRMP.Log("[EOS] " + reason + "; signing in again and keeping the session.");
+            authentication.ReauthenticateAfterInvalidP2PIdentity();
+            return true;
+        }
+
         private void QueueLocalIdentityFailure(string reason)
         {
             if (localIdentityFailureQueued) return;
@@ -221,7 +255,8 @@ namespace SRMultiplayer.EpicSDK
 
                 if (result == Result.InvalidUser)
                 {
-                    QueueLocalIdentityFailure("EOS rejected the local Product User ID while reading P2P data");
+                    if (!TryRecoverIdentity("EOS rejected the local Product User ID while reading P2P data"))
+                        QueueLocalIdentityFailure("EOS rejected the local Product User ID while reading P2P data");
                     break;
                 }
                 if(result != Result.Success || outPacketSizeBytes == 0)
@@ -242,7 +277,8 @@ namespace SRMultiplayer.EpicSDK
                 result = p2PInterface.ReceivePacket(ref receivePacketOptions, ref senderUserId, ref socketId, out byte outChannel, buffer, out uint outBytesWritten);
                 if (result == Result.InvalidUser)
                 {
-                    QueueLocalIdentityFailure("EOS rejected the local Product User ID while receiving P2P data");
+                    if (!TryRecoverIdentity("EOS rejected the local Product User ID while receiving P2P data"))
+                        QueueLocalIdentityFailure("EOS rejected the local Product User ID while receiving P2P data");
                     break;
                 }
                 if (result != Result.Success) break;
@@ -288,6 +324,11 @@ namespace SRMultiplayer.EpicSDK
                 Data = new ArraySegment<byte>(data)
             };
             var result = p2PInterface.SendPacket(ref sendPacketOptions);
+            if (result == Result.InvalidUser)
+            {
+                TryRecoverIdentity("EOS rejected the local Product User ID while sending P2P data");
+                return;
+            }
             if(result != Result.Success)
             {
                 SRMP.Log($"Failed to send packet: Error - {result}");

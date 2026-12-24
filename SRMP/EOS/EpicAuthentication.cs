@@ -18,6 +18,11 @@ namespace SRMultiplayer.EpicSDK
 
         public bool DeviceCreated { get; private set; }
         public bool IsLoggedIn { get; private set; }
+        /// <summary>
+        /// True while an EOS Connect login (initial or periodic token renewal)
+        /// is in flight. P2P should wait for it instead of ending the session.
+        /// </summary>
+        public bool IsLoggingIn => loginPending;
         public string Username { get; private set; } = "NoUsername";
         public ProductUserId ProductUserId { get; private set; }
 
